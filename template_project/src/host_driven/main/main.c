@@ -63,13 +63,10 @@ static const char* TAG = "microtvm";
 static inline __attribute__((always_inline))
 void* enable_esp_pie()
 {
-    /* Enable PIE once for all channels */
-    asm volatile (
-        "csrsi  0x7f2, 0b01        \n\t"
-        "li     x29, 0b10          \n\t"
-        "esp.movx.w.cfg x29        \n\t"
-        ::: "x29"
-    );
+    /* First use lets FreeRTOS establish PIE ownership. Directly setting
+     * CSR 0x7f2 bypasses its lazy context-management bookkeeping. */
+    unsigned cfg = 2;
+    asm volatile ("esp.movx.w.cfg %0" :: "cr"(cfg) : "memory");
     return (void*)0;  // TODO: check if TVM has void return type?
 }
 
