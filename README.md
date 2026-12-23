@@ -1,15 +1,39 @@
 # MicroTVM ESP-IDF Template
 
-Project API files to deploy MicroTVM Models to ESP-IDF compatible devices (ESP32 & ESP32-C3)
+Deploy microTVM models to ESP32, ESP32-C3 and ESP32-P4 with the ESP-IDF Project API.
+
+## Host-driven parallel execution
+
+In the Python 3.10 environment with the TVM fork, install the project server dependencies with
+`python -m pip install -r requirements.txt`. Keep the ESP-IDF tools in their own SDK environment.
+The `idf.py` command on PATH must run with that environment.
+
+The host-driven adapter runs one callback on a single-core build or when one task is requested.
+Otherwise it uses the caller for task 0 and a persistent helper pinned to core 1 for task 1.
+The caller waits for both tasks even after failure. The lowest failing logical task ID supplies
+the status. A failed task releases its peer from an unfinished barrier. Callbacks must check
+barrier results before continuing. Overlapping two-task launches are rejected. A failure can
+leave partial writes, so callers must discard failed results.
+
+Run `TVM_HOME=/path/to/built/tvm tests/parallel/run.sh` from this repository to test the adapter
+with POSIX threads, a C11 compiler and `timeout` on Linux. Alternatively set `CRT_DIR` to a
+standalone CRT directory. These tests need no SDK or board.
 
 ## Usage
 
-Example usage:
+With the FLEX fork, you can also run the following project commands with `flex` in place of `tvmc`.
 
 ```bash
-tvmc micro create ./prj mlf.tar template --template-dir /path/to/template_project --project-option project_type=host_driven idf_target=esp32
-tvmc micro build -./prj template --template-dir /path/to/template_project --project-option verbose=false
-tvmc micro flash ./prj template --template-dir /path/to/template_project
+tvmc micro create ./prj mlf.tar template --template-dir /path/to/template_project \
+  --project-option project_type=host_driven idf_target=esp32p4 transport=uart optimize=2 toolchain=gcc
+tvmc micro build ./prj template --template-dir /path/to/template_project \
+  --project-option idf_target=esp32p4 transport=uart toolchain=gcc
+```
+
+To flash the built project to a connected board, use the matching target.
+
+```bash
+tvmc micro flash ./prj template --template-dir /path/to/template_project --project-option idf_target=esp32p4
 ```
 
 ## Prerequisites
@@ -29,7 +53,7 @@ The Project API templates supports the following config options:
 - `extra_files_tar`: If given, during generate_project, uncompress the tarball at this path into the project dir.
 - `project_type`: Type of project to generate. (Choices: `host_driven`, `micro_kws`)
 - `verbose`: Run build with verbose output.
-- `idf_target`: Name of the Espressif board to build for. (Choices: `esp32`, `esp32c3`)
+- `idf_target`: Name of the Espressif board to build for. (Choices: `esp32`, `esp32c3`, `esp32p4`)
 - `idf_serial_port`: Name of the serial port. (Leave empty to automatic lookup)
 - `idf_serial_baud`: Baudrate of the serial port.
 - `warning_as_error`: Treat warnings as errors and raise an Exception.
