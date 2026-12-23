@@ -17,6 +17,6 @@ for single in 0 1; do
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread \
         -DCONFIG_ESP_SYSTEM_SINGLE_CORE_MODE="$single" \
         -I"$here" -I"$build" -I"$crt/include" \
-        "$adapter" "$here/test_parallel.c" -o "$build/test"
+        "$adapter" "$here/host_freertos.c" "$here/test_parallel.c" -o "$build/test"
     timeout 10s "$build/test"
 done

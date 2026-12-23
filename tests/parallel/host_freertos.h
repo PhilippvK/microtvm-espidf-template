@@ -42,6 +42,15 @@ typedef StaticTask_t* TaskHandle_t;
 #define configASSERT assert
 #define taskYIELD() sched_yield()
 
+// Shared test controls. Only change fault injection between launches.
+typedef struct {
+  int fail_start_sem, fail_done_sem, fail_task, fail_start, timeout_once;
+  int joins, workers;
+} HostFreeRTOS;
+
+extern HostFreeRTOS host_rtos;
+void host_rtos_shutdown(void);
+
 SemaphoreHandle_t xSemaphoreCreateBinaryStatic(StaticSemaphore_t* storage);
 int xSemaphoreTake(SemaphoreHandle_t sem, uint32_t ticks);
 int xSemaphoreGive(SemaphoreHandle_t sem);
