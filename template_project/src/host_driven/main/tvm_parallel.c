@@ -18,166 +18,133 @@
  */
 
 #include <stdatomic.h>
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #if CONFIG_IDF_TARGET_ESP32P4
 #include "esp_pie.h"
 #endif
 
 #include <tvm/runtime/c_backend_api.h>
-#include <tvm/runtime/c_runtime_api.h>
 
-#define TVM_FREERTOS_NUM_WORKERS 2
-#define TVM_WORKER_STACK_BYTES   4096
-#define TVM_WORKER_PRIORITY      5
+#if !CONFIG_ESP_SYSTEM_SINGLE_CORE_MODE && !CONFIG_FREERTOS_UNICORE && configNUMBER_OF_CORES != 1
+#define TVM_USE_HELPER 1
+#else
+#define TVM_USE_HELPER 0
+#endif
 
-typedef struct {
-  atomic_int counters[TVM_FREERTOS_NUM_WORKERS];
-} TVMFreeRTOSBarrier;
+#if TVM_USE_HELPER
+#define TVM_WORKER_STACK_BYTES 4096
+#define TVM_WORKER_PRIORITY 5
 
 typedef struct {
   FTVMParallelLambda flambda;
   void* cdata;
   TVMParallelGroupEnv env;
-
-  TVMFreeRTOSBarrier barrier;
-
+  atomic_int counters[2];
+  atomic_int status[2];
   SemaphoreHandle_t worker_start;
   SemaphoreHandle_t worker_done;
-
-  volatile int active;
 } TVMFreeRTOSParallelState;
 
-static TVMFreeRTOSParallelState g_tvm_parallel;
-static TaskHandle_t g_tvm_worker_task = NULL;
-static StaticTask_t g_tvm_worker_tcb;
-static StackType_t g_tvm_worker_stack[TVM_WORKER_STACK_BYTES / sizeof(StackType_t)];
-static SemaphoreHandle_t g_worker_start_sem = NULL;
-static SemaphoreHandle_t g_worker_done_sem = NULL;
-static StaticSemaphore_t g_worker_start_buf;
-static StaticSemaphore_t g_worker_done_buf;
+static int tvm_run_task(TVMFreeRTOSParallelState* st, int id) {
+  int rc = st->flambda(id, &st->env, st->cdata);
+  // A peer may still be waiting at a barrier this task will never reach.
+  atomic_store_explicit(&st->status[id], rc, memory_order_release);
+  return rc;
+}
 
 static void tvm_worker_main(void* arg) {
 #if CONFIG_IDF_TARGET_ESP32P4
   enable_esp_pie();
 #endif
-  TVMFreeRTOSParallelState* st = (TVMFreeRTOSParallelState*)arg;
-
+  TVMFreeRTOSParallelState* st = arg;
   for (;;) {
-    xSemaphoreTake(st->worker_start, portMAX_DELAY);
-
-    if (st->active) {
-      st->flambda(1, &st->env, st->cdata);
-      xSemaphoreGive(st->worker_done);
-    }
+    if (xSemaphoreTake(st->worker_start, portMAX_DELAY) != pdTRUE) continue;
+    tvm_run_task(st, 1);
+    xSemaphoreGive(st->worker_done);
   }
 }
 
-static void tvm_freertos_parallel_init_once(void) {
-  static bool initialized = false;
-  if (initialized) return;
+static int tvm_start_worker(TVMFreeRTOSParallelState* st) {
+  static StaticSemaphore_t start_buf, done_buf;
+  static StaticTask_t tcb;
+  static StackType_t stack[TVM_WORKER_STACK_BYTES / sizeof(StackType_t)];
+  static TaskHandle_t worker;
 
-  g_worker_start_sem = xSemaphoreCreateBinaryStatic(&g_worker_start_buf);
-  g_worker_done_sem = xSemaphoreCreateBinaryStatic(&g_worker_done_buf);
+  if (worker) return 0;
+  if (!st->worker_start) st->worker_start = xSemaphoreCreateBinaryStatic(&start_buf);
+  if (!st->worker_start) return -1;
+  if (!st->worker_done) st->worker_done = xSemaphoreCreateBinaryStatic(&done_buf);
+  if (!st->worker_done) return -1;
 
-  g_tvm_parallel.worker_start = g_worker_start_sem;
-  g_tvm_parallel.worker_done = g_worker_done_sem;
-  g_tvm_parallel.active = 0;
-
-  g_tvm_worker_task = xTaskCreateStaticPinnedToCore(
-      tvm_worker_main,
-      "tvm_worker1",
-      TVM_WORKER_STACK_BYTES / sizeof(StackType_t),
-      &g_tvm_parallel,
-      TVM_WORKER_PRIORITY,
-      g_tvm_worker_stack,
-      &g_tvm_worker_tcb,
-      1  // core 1
-  );
-
-  configASSERT(g_tvm_worker_task != NULL);
-  initialized = true;
+  worker = xTaskCreateStaticPinnedToCore(tvm_worker_main, "tvm_worker1", TVM_WORKER_STACK_BYTES, st,
+                                         TVM_WORKER_PRIORITY, stack, &tcb, 1);
+  return worker ? 0 : -1;
 }
 
-int TVMBackendParallelLaunch(FTVMParallelLambda flambda, void* cdata, int num_task) {
-#if CONFIG_ESP_SYSTEM_SINGLE_CORE_MODE
-  TVMParallelGroupEnv env;
-  TVMFreeRTOSBarrier barrier;
-
-  env.num_task = 1;
-  env.sync_handle = &barrier;
-
-  atomic_store(&barrier.counters[0], 0);
-
-  flambda(0, &env, cdata);
-  return 0;
-#else
-  tvm_freertos_parallel_init_once();
-
-  // TVM convention: num_task == 0 means "runtime decides".
-  int ntasks = num_task;
-  if (ntasks <= 0) ntasks = TVM_FREERTOS_NUM_WORKERS;
-  if (ntasks > TVM_FREERTOS_NUM_WORKERS) ntasks = TVM_FREERTOS_NUM_WORKERS;
-
-  if (ntasks == 1) {
-    TVMFreeRTOSBarrier barrier;
-    TVMParallelGroupEnv env;
-
-    env.num_task = 1;
-    env.sync_handle = &barrier;
-
-    atomic_store(&barrier.counters[0], 0);
-
-    flambda(0, &env, cdata);
-    return 0;
-  }
-
-  TVMFreeRTOSParallelState* st = &g_tvm_parallel;
+static int tvm_launch_pair(FTVMParallelLambda flambda, void* cdata) {
+  static TVMFreeRTOSParallelState state;
+  TVMFreeRTOSParallelState* st = &state;
+  if (tvm_start_worker(st) != 0) return -1;
 
   st->flambda = flambda;
   st->cdata = cdata;
-  st->env.num_task = ntasks;
-  st->env.sync_handle = &st->barrier;
-
-  for (int i = 0; i < TVM_FREERTOS_NUM_WORKERS; ++i) {
-    atomic_store_explicit(&st->barrier.counters[i], 0, memory_order_relaxed);
+  st->env.num_task = 2;
+  st->env.sync_handle = st;
+  for (int i = 0; i < 2; ++i) {
+    atomic_store_explicit(&st->counters[i], 0, memory_order_relaxed);
+    atomic_store_explicit(&st->status[i], 0, memory_order_relaxed);
   }
 
-  st->active = 1;
-
-  xSemaphoreGive(st->worker_start);
-
-  // Caller/core 0 handles task 0.
-  flambda(0, &st->env, cdata);
-
-  // Wait for core 1.
-  xSemaphoreTake(st->worker_done, portMAX_DELAY);
-
-  st->active = 0;
-
-  return 0;
+  if (xSemaphoreGive(st->worker_start) != pdTRUE) return -1;
+  int caller = tvm_run_task(st, 0);
+  // The helper may still use the caller's stack. Always join, even on failure.
+  while (xSemaphoreTake(st->worker_done, portMAX_DELAY) != pdTRUE) {
+    // A timed-out wait must not release the closure or re-run either task.
+  }
+  // Prefer the lowest failing logical task ID, regardless of completion order.
+  return caller ? caller : atomic_load_explicit(&st->status[1], memory_order_acquire);
+}
 #endif
+
+int TVMBackendParallelLaunch(FTVMParallelLambda flambda, void* cdata, int num_task) {
+#if TVM_USE_HELPER
+  // Zero requests the available team. The adapter has at most one helper.
+  if (num_task != 1) {
+    // A nested or concurrent launch must not replace an in-flight closure.
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set_explicit(&busy, memory_order_acquire)) return -1;
+    int status = tvm_launch_pair(flambda, cdata);
+    atomic_flag_clear_explicit(&busy, memory_order_release);
+    return status;
+  }
+#else
+  (void)num_task;
+#endif
+  TVMParallelGroupEnv env = {.num_task = 1};
+  return flambda(0, &env, cdata);
 }
 
 int TVMBackendParallelBarrier(int task_id, TVMParallelGroupEnv* penv) {
-  TVMFreeRTOSBarrier* barrier = (TVMFreeRTOSBarrier*)penv->sync_handle;
-  int num_task = penv->num_task;
-
-  int old_counter = atomic_fetch_add_explicit(
-      &barrier->counters[task_id], 1, memory_order_release);
-
-  for (int i = 0; i < num_task; ++i) {
-    if (i == task_id) continue;
-
-    while (atomic_load_explicit(&barrier->counters[i], memory_order_relaxed) <= old_counter) {
-      taskYIELD();
-    }
+#if TVM_USE_HELPER
+  if (penv->num_task == 1) return 0;
+  TVMFreeRTOSParallelState* st = penv->sync_handle;
+  int peer = 1 - task_id;
+  int previous = atomic_fetch_add_explicit(&st->counters[task_id], 1, memory_order_release);
+  for (;;) {
+    // Read the counter after status so that an already completed barrier wins
+    // over a later failure in the peer's next phase.
+    int status = atomic_load_explicit(&st->status[peer], memory_order_acquire);
+    if (atomic_load_explicit(&st->counters[peer], memory_order_acquire) > previous) return 0;
+    if (status) return status;
+    taskYIELD();
   }
-
-  atomic_thread_fence(memory_order_acquire);
+#else
+  (void)task_id;
+  (void)penv;
   return 0;
+#endif
 }
