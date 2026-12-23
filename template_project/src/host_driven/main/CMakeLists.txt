@@ -35,6 +35,7 @@ endif()
 idf_component_register(
     SRCS
     main.c
+    tvm_parallel.c
     ${EXTRA_SRCS}
     ${TVM_SRCS}
     ${TVM_KERNEL_SRCS}
