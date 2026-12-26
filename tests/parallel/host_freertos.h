@@ -45,10 +45,12 @@ typedef StaticTask_t* TaskHandle_t;
 // Shared test controls. Only change fault injection between launches.
 typedef struct {
   int fail_start_sem, fail_done_sem, fail_task, fail_start, timeout_once;
-  int joins, workers;
+  int joins, workers, misplaced;
 } HostFreeRTOS;
 
 extern HostFreeRTOS host_rtos;
+extern _Thread_local int host_core;
+static inline int xPortGetCoreID(void) { return host_core; }
 void host_rtos_shutdown(void);
 
 SemaphoreHandle_t xSemaphoreCreateBinaryStatic(StaticSemaphore_t* storage);

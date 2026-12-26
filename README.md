@@ -12,8 +12,11 @@ The host-driven adapter runs one callback on a single-core build or when one tas
 Otherwise it uses the caller for task 0 and a persistent helper pinned to core 1 for task 1.
 The caller waits for both tasks even after failure. The lowest failing logical task ID supplies
 the status. A failed task releases its peer from an unfinished barrier. Callbacks must check
-barrier results before continuing. Overlapping two-task launches are rejected. A failure can
-leave partial writes, so callers must discard failed results.
+barrier results before continuing. Pin the caller task to core 0. The adapter checks both core
+IDs and rejects negative counts, null callbacks, nested and concurrent launches, including
+one-task launches. A failure can leave partial writes, so callers must discard failed results.
+Zero requests the available team. The adapter caps larger requests at the available team size.
+A FLEX loop with an explicit worker count also checks the actual count in its callback.
 
 Run `TVM_HOME=/path/to/built/tvm tests/parallel/run.sh` from this repository to test the adapter
 with POSIX threads, a C11 compiler and `timeout` on Linux. Alternatively set `CRT_DIR` to a

@@ -50,7 +50,8 @@ typedef struct {
 } TVMFreeRTOSParallelState;
 
 static int tvm_run_task(TVMFreeRTOSParallelState* st, int id) {
-  int rc = st->flambda(id, &st->env, st->cdata);
+  // A misplaced helper must wake a peer already waiting at the barrier.
+  int rc = xPortGetCoreID() == id ? st->flambda(id, &st->env, st->cdata) : -1;
   // A peer may still be waiting at a barrier this task will never reach.
   atomic_store_explicit(&st->status[id], rc, memory_order_release);
   return rc;
@@ -111,21 +112,24 @@ static int tvm_launch_pair(FTVMParallelLambda flambda, void* cdata) {
 #endif
 
 int TVMBackendParallelLaunch(FTVMParallelLambda flambda, void* cdata, int num_task) {
+  // The caller participates on CPU 0. Guard one-task launches too, since an
+  // overlapping launch could otherwise reuse the same CRT workspace or PIE state.
+  static atomic_flag busy = ATOMIC_FLAG_INIT;
+  if (!flambda || num_task < 0 || xPortGetCoreID() != 0) return -1;
+  if (atomic_flag_test_and_set_explicit(&busy, memory_order_acquire)) return -1;
+  int status;
 #if TVM_USE_HELPER
-  // Zero requests the available team. The adapter has at most one helper.
+  // Preserve the CRT convention that an unspecified team uses all workers.
   if (num_task != 1) {
-    // A nested or concurrent launch must not replace an in-flight closure.
-    static atomic_flag busy = ATOMIC_FLAG_INIT;
-    if (atomic_flag_test_and_set_explicit(&busy, memory_order_acquire)) return -1;
-    int status = tvm_launch_pair(flambda, cdata);
-    atomic_flag_clear_explicit(&busy, memory_order_release);
-    return status;
-  }
-#else
-  (void)num_task;
+    status = tvm_launch_pair(flambda, cdata);
+  } else
 #endif
-  TVMParallelGroupEnv env = {.num_task = 1};
-  return flambda(0, &env, cdata);
+  {
+    TVMParallelGroupEnv env = {.num_task = 1};
+    status = flambda(0, &env, cdata);
+  }
+  atomic_flag_clear_explicit(&busy, memory_order_release);
+  return status;
 }
 
 int TVMBackendParallelBarrier(int task_id, TVMParallelGroupEnv* penv) {

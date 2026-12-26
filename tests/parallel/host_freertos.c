@@ -20,6 +20,7 @@
 #include "host_freertos.h"
 
 HostFreeRTOS host_rtos;
+_Thread_local int host_core;
 static int shutdown_worker;
 static TaskHandle_t helper;
 static SemaphoreHandle_t start, done;
@@ -43,6 +44,7 @@ int xSemaphoreTake(SemaphoreHandle_t sem, uint32_t ticks) {
     return pdFALSE;
   }
   assert(sem_wait(sem) == 0);
+  if (sem == start) host_core = host_rtos.misplaced ? 0 : 1;
   if (sem == start && shutdown_worker) pthread_exit(NULL);
   if (sem == done) ++host_rtos.joins;
   return pdTRUE;
